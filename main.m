@@ -7,7 +7,6 @@
 #include <stdio.h>
 #include <string.h>
 
-// Private IOKit HID APIs (work without root)
 typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
 typedef struct __IOHIDServiceClient *IOHIDServiceClientRef;
 typedef struct __IOHIDEvent *IOHIDEventRef;
@@ -22,8 +21,8 @@ extern double IOHIDEventGetFloatValue(IOHIDEventRef event, int32_t field);
 
 static const int64_t kIOHIDEventTypeTemperature = 15;
 static const int32_t kIOHIDEventFieldTemperatureLevel = (15 << 16);
-static const int64_t kUsageCapsLock = 0x700000039LL; // 30064771129
-static const int64_t kUsageEscape   = 0x700000029LL; // 30064771113
+static const int64_t kUsageCapsLock = 0x700000039LL;
+static const int64_t kUsageEscape   = 0x700000029LL;
 
 static NSString *const kPrefToggleKey = @"com.local.mac-caps-temp.CapsAsEscapeEnabled";
 static NSString *const kModifierPairsKey = @"HIDKeyboardModifierMappingPairs";
@@ -34,7 +33,6 @@ static bool gSuppressEscUp = false;
 static IOHIDEventSystemClientRef gTempClient = NULL;
 static IOHIDEventSystemClientRef gKbdClient = NULL;
 
-// --- Caps Lock state control ---
 static void set_caps_lock(bool state) {
     io_service_t service = IOServiceGetMatchingService(0, IOServiceMatching(kIOHIDSystemClass));
     if (!service) return;
@@ -47,16 +45,13 @@ static void set_caps_lock(bool state) {
     IOObjectRelease(service);
 }
 
-// --- Native macOS Modifier Keys sync (Caps Lock <-> Escape) ---
 static NSArray<NSDictionary *> *updated_modifier_pairs(NSArray *existing, bool mapCapsToEsc) {
     NSMutableArray<NSDictionary *> *result = [NSMutableArray array];
     if ([existing isKindOfClass:[NSArray class]]) {
         for (id item in existing) {
             if (![item isKindOfClass:[NSDictionary class]]) continue;
             NSNumber *src = item[@"HIDKeyboardModifierMappingSrc"];
-            if (src && [src longLongValue] == kUsageCapsLock) {
-                continue; // Strip existing Caps Lock rule
-            }
+            if (src && [src longLongValue] == kUsageCapsLock) continue;
             [result addObject:item];
         }
     }
@@ -112,7 +107,6 @@ static void apply_caps_as_escape(bool enable) {
 
     NSMutableSet<NSString *> *updatedPrefKeys = [NSMutableSet set];
 
-    // 1. Update all currently connected keyboards live + save to System Settings prefs
     if (gKbdClient) {
         CFArrayRef services = IOHIDEventSystemClientCopyServices(gKbdClient);
         if (services) {
@@ -128,14 +122,12 @@ static void apply_caps_as_escape(bool enable) {
                 update_pref_for_key(prefKey, enable, &pairs);
                 [updatedPrefKeys addObject:prefKey];
 
-                // Apply immediately to live HID keyboard without touching UserKeyMapping
                 IOHIDServiceClientSetProperty(svc, (__bridge CFStringRef)kModifierPairsKey, (__bridge CFArrayRef)pairs);
             }
             CFRelease(services);
         }
     }
 
-    // 2. Keep saved internal + Corsair K70 prefs in sync even if Corsair is unplugged
     NSArray<NSString *> *knownKeys = @[
         @"com.apple.keyboard.modifiermapping.1452-641-0",
         @"com.apple.keyboard.modifiermapping.6940-6997-0"
@@ -156,7 +148,6 @@ static void apply_caps_as_escape(bool enable) {
 
     CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
 
-    // 3. Enable or disable the CGEventTap accordingly
     if (gTap) {
         CGEventTapEnable(gTap, enable);
     }
@@ -164,7 +155,6 @@ static void apply_caps_as_escape(bool enable) {
     [[NSUserDefaults standardUserDefaults] setBool:enable forKey:kPrefToggleKey];
 }
 
-// --- CGEventTap callback (active only when toggle is ON) ---
 static CGEventRef key_callback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
     (void)proxy;
     (void)refcon;
@@ -208,7 +198,20 @@ static CGEventRef key_callback(CGEventTapProxy proxy, CGEventType type, CGEventR
     return event;
 }
 
-// --- M1 CPU Performance Core Average temperature ---
+static bool try_setup_event_tap(void) {
+    if (gTap) return true;
+    if (!AXIsProcessTrusted()) return false;
+
+    CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
+    gTap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, key_callback, NULL);
+    if (!gTap) return false;
+
+    CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, gTap, 0);
+    CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
+    CGEventTapEnable(gTap, gCapsAsEscapeEnabled);
+    return true;
+}
+
 static void init_hid_clients(void) {
     gTempClient = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
     if (gTempClient) {
@@ -254,49 +257,82 @@ static double read_pcore_avg_temp(bool printAll) {
     return (count > 0) ? (sum / count) : -1.0;
 }
 
-// --- Menu bar controller ---
-@interface MenuController : NSObject
+@interface AppDelegate : NSObject <NSApplicationDelegate>
 @property (strong) NSStatusItem *statusItem;
 @property (strong) NSMenuItem *toggleItem;
+@property (strong) NSMenuItem *permItem;
+@property (strong) NSTimer *permTimer;
 @property (strong) NSDictionary *attrs;
-- (void)updateTemp;
-- (void)toggleCapsMode:(id)sender;
 @end
 
-@implementation MenuController
-- (instancetype)init {
-    if ((self = [super init])) {
-        _statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-        _attrs = @{NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:0 weight:NSFontWeightRegular]};
+@implementation AppDelegate
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    (void)notification;
 
-        NSMenu *menu = [[NSMenu alloc] init];
-        _toggleItem = [[NSMenuItem alloc] initWithTitle:@"Caps Lock → Escape (⌘+⇪ for Caps)"
+    self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    self.attrs = @{NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:0 weight:NSFontWeightRegular]};
+
+    NSMenu *menu = [[NSMenu alloc] init];
+    self.toggleItem = [[NSMenuItem alloc] initWithTitle:@"Caps Lock → Escape (⌘+⇪ for Caps)"
                                                  action:@selector(toggleCapsMode:)
                                           keyEquivalent:@""];
-        _toggleItem.target = self;
-        _toggleItem.state = gCapsAsEscapeEnabled ? NSControlStateValueOn : NSControlStateValueOff;
-        [menu addItem:_toggleItem];
-        [menu addItem:[NSMenuItem separatorItem]];
-        [menu addItemWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
-        _statusItem.menu = menu;
+    self.toggleItem.target = self;
+    self.toggleItem.state = gCapsAsEscapeEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:self.toggleItem];
 
-        [self updateTemp];
-        [NSTimer scheduledTimerWithTimeInterval:3.0 target:self selector:@selector(updateTemp) userInfo:nil repeats:YES];
+    self.permItem = [[NSMenuItem alloc] initWithTitle:@"⚠️ Grant Accessibility Permission..."
+                                               action:@selector(openAccessibilitySettings:)
+                                        keyEquivalent:@""];
+    self.permItem.target = self;
+    self.permItem.hidden = YES;
+    [menu addItem:self.permItem];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+    [menu addItemWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
+    self.statusItem.menu = menu;
+
+    [self updateTemp];
+    [NSTimer scheduledTimerWithTimeInterval:3.0 target:self selector:@selector(updateTemp) userInfo:nil repeats:YES];
+
+    if (!try_setup_event_tap()) {
+        self.permItem.hidden = NO;
+        NSDictionary *opts = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
+        AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+        self.permTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                          target:self
+                                                        selector:@selector(pollAccessibility)
+                                                        userInfo:nil
+                                                         repeats:YES];
     }
-    return self;
+}
+
+- (void)pollAccessibility {
+    if (try_setup_event_tap()) {
+        self.permItem.hidden = YES;
+        [self.permTimer invalidate];
+        self.permTimer = nil;
+    }
+}
+
+- (void)openAccessibilitySettings:(id)sender {
+    (void)sender;
+    NSDictionary *opts = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
+    AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+    NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
+    [[NSWorkspace sharedWorkspace] openURL:url];
 }
 
 - (void)toggleCapsMode:(id)sender {
     (void)sender;
     bool nextState = !gCapsAsEscapeEnabled;
     apply_caps_as_escape(nextState);
-    _toggleItem.state = nextState ? NSControlStateValueOn : NSControlStateValueOff;
+    self.toggleItem.state = nextState ? NSControlStateValueOn : NSControlStateValueOff;
 }
 
 - (void)updateTemp {
     double t = read_pcore_avg_temp(false);
     NSString *title = (t >= 0.0) ? [NSString stringWithFormat:@"%.1f°C", t] : @"--.-°C";
-    _statusItem.button.attributedTitle = [[NSAttributedString alloc] initWithString:title attributes:_attrs];
+    self.statusItem.button.attributedTitle = [[NSAttributedString alloc] initWithString:title attributes:self.attrs];
 }
 @end
 
@@ -310,30 +346,17 @@ int main(int argc, const char *argv[]) {
             return 0;
         }
 
-        // Determine initial toggle state (saved preference, else match current System Settings)
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
         bool initialEnabled = ([defaults objectForKey:kPrefToggleKey] != nil)
             ? [defaults boolForKey:kPrefToggleKey]
             : detect_current_caps_as_escape();
 
-        CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
-        gTap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, key_callback, NULL);
-        if (gTap) {
-            CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, gTap, 0);
-            CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
-        } else {
-            // Trigger macOS's native Accessibility prompt for /Applications/MacCapsTemp.app
-            NSDictionary *opts = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
-            AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
-            fprintf(stderr, "Accessibility permission required for Cmd+CapsLock. Grant access to MacCapsTemp.app and reopen.\n");
-        }
-
         apply_caps_as_escape(initialEnabled);
 
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        MenuController *controller = [[MenuController alloc] init];
-        (void)controller;
+        AppDelegate *delegate = [[AppDelegate alloc] init];
+        [app setDelegate:delegate];
         [app run];
     }
     return 0;
