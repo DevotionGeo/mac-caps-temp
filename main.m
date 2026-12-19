@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import <Carbon/Carbon.h>
+#import <ServiceManagement/ServiceManagement.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/hidsystem/IOHIDLib.h>
 #import <IOKit/hidsystem/IOHIDParameter.h>
@@ -35,7 +36,6 @@ static EventHotKeyRef gPlainEscHotKey = NULL;
 static IOHIDEventSystemClientRef gTempClient = NULL;
 static IOHIDEventSystemClientRef gKbdClient = NULL;
 
-// --- Caps Lock hardware state ---
 static bool get_caps_lock(void) {
     io_service_t service = IOServiceGetMatchingService(0, IOServiceMatching(kIOHIDSystemClass));
     if (!service) return false;
@@ -60,7 +60,6 @@ static void set_caps_lock(bool state) {
     IOObjectRelease(service);
 }
 
-// --- Carbon Global HotKeys (no Accessibility permission, no blue menu bar icon) ---
 static void set_plain_esc_hotkey(bool enable) {
     if (enable && !gPlainEscHotKey) {
         EventHotKeyID hkID = { kHotKeySig, 2 };
@@ -94,19 +93,16 @@ static OSStatus hotkey_handler(EventHandlerCallRef nextHandler, EventRef event, 
     }
 
     if (hkID.id == 1) {
-        // Cmd + Caps Lock (Esc): toggle Caps Lock ON/OFF
         bool nextCaps = !get_caps_lock();
         set_caps_lock(nextCaps);
         set_plain_esc_hotkey(nextCaps);
     } else if (hkID.id == 2) {
-        // Plain Caps Lock (Esc) while Caps Lock is ON: turn Caps Lock OFF
         set_caps_lock(false);
         set_plain_esc_hotkey(false);
     }
     return noErr;
 }
 
-// --- Native macOS Modifier Keys sync (Caps Lock <-> Escape) ---
 static NSArray<NSDictionary *> *updated_modifier_pairs(NSArray *existing, bool mapCapsToEsc) {
     NSMutableArray<NSDictionary *> *result = [NSMutableArray array];
     if ([existing isKindOfClass:[NSArray class]]) {
@@ -218,7 +214,6 @@ static void apply_caps_as_escape(bool enable, bool savePref) {
     }
 }
 
-// --- M1 CPU Performance Core Average temperature ---
 static void init_hid_clients(void) {
     gTempClient = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
     if (gTempClient) {
@@ -267,6 +262,7 @@ static double read_pcore_avg_temp(bool printAll) {
 @interface AppDelegate : NSObject <NSApplicationDelegate>
 @property (strong) NSStatusItem *statusItem;
 @property (strong) NSMenuItem *toggleItem;
+@property (strong) NSMenuItem *loginItem;
 @property (strong) NSDictionary *attrs;
 @property (strong) dispatch_source_t sigTermSource;
 @end
@@ -278,7 +274,6 @@ static double read_pcore_avg_temp(bool printAll) {
     EventTypeSpec eventType = { kEventClassKeyboard, kEventHotKeyPressed };
     InstallApplicationEventHandler(&hotkey_handler, 1, &eventType, NULL, NULL);
 
-    // Ensure pkill / SIGTERM triggers applicationWillTerminate: cleanly
     signal(SIGTERM, SIG_IGN);
     self.sigTermSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
     dispatch_source_set_event_handler(self.sigTermSource, ^{
@@ -304,6 +299,16 @@ static double read_pcore_avg_temp(bool printAll) {
     self.toggleItem.state = gCapsAsEscapeEnabled ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:self.toggleItem];
 
+    if (@available(macOS 13.0, *)) {
+        self.loginItem = [[NSMenuItem alloc] initWithTitle:@"Launch at Login"
+                                                    action:@selector(toggleLaunchAtLogin:)
+                                             keyEquivalent:@""];
+        self.loginItem.target = self;
+        self.loginItem.state = (SMAppService.mainAppService.status == SMAppServiceStatusEnabled)
+            ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:self.loginItem];
+    }
+
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
     self.statusItem.menu = menu;
@@ -314,7 +319,6 @@ static double read_pcore_avg_temp(bool printAll) {
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
-    // Restore Caps Lock -> Caps Lock and unregister hotkeys without overwriting saved preference
     apply_caps_as_escape(false, false);
 }
 
@@ -323,6 +327,20 @@ static double read_pcore_avg_temp(bool printAll) {
     bool nextState = !gCapsAsEscapeEnabled;
     apply_caps_as_escape(nextState, true);
     self.toggleItem.state = nextState ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
+- (void)toggleLaunchAtLogin:(id)sender {
+    (void)sender;
+    if (@available(macOS 13.0, *)) {
+        NSError *err = nil;
+        if (SMAppService.mainAppService.status == SMAppServiceStatusEnabled) {
+            [SMAppService.mainAppService unregisterAndReturnError:&err];
+        } else {
+            [SMAppService.mainAppService registerAndReturnError:&err];
+        }
+        self.loginItem.state = (SMAppService.mainAppService.status == SMAppServiceStatusEnabled)
+            ? NSControlStateValueOn : NSControlStateValueOff;
+    }
 }
 
 - (void)updateTemp {
