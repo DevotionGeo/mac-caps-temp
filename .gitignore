@@ -1,3 +1,6 @@
-MacCapsTemp.app/
+*.dmg
 *.zip
+*.app/
+build/
+MacCapsTemp
 .DS_Store
